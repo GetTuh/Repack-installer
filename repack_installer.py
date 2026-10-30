@@ -588,7 +588,7 @@ class WineInstallerWindow(Adw.ApplicationWindow):
         self.exe_row = Adw.EntryRow(title='Game Executable (best guess — verify this)')
         self.exe_row.set_visible(False)
         self.exe_row.connect('changed', self._on_exe_changed)
-        exe_browse_btn = Gtk.Button(icon_name='document-open-symbolic')
+        exe_browse_btn = Gtk.Button(icon_name='folder-open-symbolic')
         exe_browse_btn.set_valign(Gtk.Align.CENTER)
         exe_browse_btn.set_tooltip_text('Browse for the executable')
         exe_browse_btn.connect('clicked', self._on_browse_exe)
