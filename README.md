@@ -32,6 +32,6 @@ Creates a clean Wine prefix and runs the installer through [umu-run](https://git
 ## Build from source
 
 ```bash
-flatpak install --user flathub org.gnome.Platform//50 org.gnome.Sdk//50
+flatpak install --user flathub org.gnome.Platform//51 org.gnome.Sdk//51
 flatpak run org.flatpak.Builder --user --install --force-clean build-dir io.github.GetTuh.RepackInstaller.yml
 ```
