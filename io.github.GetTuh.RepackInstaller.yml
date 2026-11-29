@@ -10,7 +10,9 @@ finish-args:
   - --socket=fallback-x11
   - --device=dri
   - --socket=pulseaudio
-  - --filesystem=home
+  - --filesystem=host
+  - --filesystem=~/.var/app/com.heroicgameslauncher.hgl
+  - --filesystem=~/.var/app/io.github.Faugus.faugus-launcher
   - --filesystem=xdg-run/gvfsd
   - --talk-name=org.freedesktop.Flatpak
 

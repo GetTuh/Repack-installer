@@ -15,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -57,7 +58,8 @@ _EXE_DENYLIST_SUBSTRINGS = (
 )
 
 _REPACK_SUFFIX_RE = re.compile(
-    r'[-._ ]*(FitGirl|DODI|CODEX|SKIDROW|PLAZA|RUNE|EMPRESS|TENOKE|Repack)s?$',
+    r'[-._ \[(]+(FitGirl|DODI|CODEX|SKIDROW|PLAZA|RUNE|EMPRESS|TENOKE|Repack)s?'
+    r'(?:[-._ ]+Repacks?)?(?:\.site)?[\])]?[-._ ]*$',
     re.IGNORECASE
 )
 
@@ -72,7 +74,9 @@ def _umu_cmd(*args, exe_dir=None, wineprefix=SHARED_WINEPREFIX):
     cmd = [
         'flatpak-spawn', '--host',
         f'--env=WINEPREFIX={wineprefix}',
-        '--env=GAMEID=0',
+        # Must contain a '-': protonfixes in UMU-Proton 11.0-2e+ does
+        # game_id.split('-')[1] and crashes with IndexError on plain "0".
+        '--env=GAMEID=umu-default',
         '--env=UMU_RUNTIME_UPDATE=0',
     ]
     if exe_dir:
@@ -81,8 +85,15 @@ def _umu_cmd(*args, exe_dir=None, wineprefix=SHARED_WINEPREFIX):
     return cmd
 
 
+def _fold_latin_accent(char):
+    base = unicodedata.normalize('NFD', char)[0]
+    return base if base.isascii() else char
+
+
 def _slugify(text):
-    text = re.sub(r'[^a-z0-9]+', '-', text.strip().lower()).strip('-')
+    # Only Latin accents are folded: decomposing other scripts would change their letters.
+    text = ''.join(_fold_latin_accent(c) for c in text.strip().lower())
+    text = re.sub(r'[\W_]+', '-', text).strip('-')
     return text or 'game'
 
 
@@ -104,7 +115,7 @@ def _new_app_name():
 
 
 def _snapshot_exes(drive_c):
-    found = set()
+    found = {}
     if not os.path.isdir(drive_c):
         return found
     for dirpath, dirnames, filenames in os.walk(drive_c):
@@ -112,8 +123,16 @@ def _snapshot_exes(drive_c):
             dirnames[:] = [d for d in dirnames if d.lower() != 'windows']
         for name in filenames:
             if name.lower().endswith('.exe'):
-                found.add(os.path.join(dirpath, name))
+                path = os.path.join(dirpath, name)
+                found[path] = _safe_ctime(path)
     return found
+
+
+def _safe_ctime(path):
+    try:
+        return os.stat(path).st_ctime_ns
+    except OSError:
+        return 0
 
 
 def _safe_size(path):
@@ -123,10 +142,12 @@ def _safe_size(path):
         return 0
 
 
-def _pick_new_exe(before, after):
+def _pick_new_exe(drive_c, before, after):
+    # ctime rather than mtime: installers restore archived mtimes, which would hide a reinstall.
     candidates = [
-        p for p in (after - before)
-        if not any(bad in os.path.basename(p).lower() for bad in _EXE_DENYLIST_SUBSTRINGS)
+        p for p, ctime in after.items()
+        if before.get(p) != ctime
+        and not any(bad in os.path.relpath(p, drive_c).lower() for bad in _EXE_DENYLIST_SUBSTRINGS)
     ]
     candidates.sort(key=_safe_size, reverse=True)
     return candidates
@@ -436,7 +457,8 @@ class WineInstallerWindow(Adw.ApplicationWindow):
 
         self.file_row = Adw.ActionRow(
             title='No file selected',
-            subtitle='Choose a Windows installer (.exe)'
+            subtitle='Choose a Windows installer (.exe)',
+            use_markup=False
         )
         self.browse_btn = Gtk.Button(label='Browse…')
         self.browse_btn.add_css_class('suggested-action')
@@ -485,7 +507,8 @@ class WineInstallerWindow(Adw.ApplicationWindow):
         default_kind = next((k for k in ('heroic', 'faugus') if self._launchers[k]), 'none')
         self.launcher_checks[default_kind].set_active(True)
 
-        self.launcher_prefix_row = Adw.ActionRow(title="Install in launcher's prefix folder")
+        self.launcher_prefix_row = Adw.ActionRow(title="Install in launcher's prefix folder",
+                                                 use_markup=False)
         self.launcher_prefix_row.set_subtitle_lines(0)
         self.launcher_prefix_switch = Gtk.Switch()
         self.launcher_prefix_switch.set_valign(Gtk.Align.CENTER)
@@ -534,7 +557,8 @@ class WineInstallerWindow(Adw.ApplicationWindow):
 
         self.status_row = Adw.ActionRow(
             title='Checking for umu-run…',
-            subtitle='Please wait'
+            subtitle='Please wait',
+            use_markup=False
         )
         self.spinner = Gtk.Spinner()
         self.spinner.set_valign(Gtk.Align.CENTER)
@@ -562,7 +586,8 @@ class WineInstallerWindow(Adw.ApplicationWindow):
 
         self.prefix_row = Adw.ActionRow(
             title='Wine prefix',
-            subtitle='Copy this into Heroic (or another launcher) as the Wine prefix for this game'
+            subtitle='Copy this into Heroic (or another launcher) as the Wine prefix for this game',
+            use_markup=False
         )
         copy_btn = Gtk.Button(icon_name='edit-copy-symbolic')
         copy_btn.set_valign(Gtk.Align.CENTER)
@@ -600,7 +625,7 @@ class WineInstallerWindow(Adw.ApplicationWindow):
         self.exe_row.add_suffix(exe_copy_btn)
         self.prefix_group.add(self.exe_row)
 
-        self.launcher_row = Adw.ActionRow()
+        self.launcher_row = Adw.ActionRow(use_markup=False)
         self.launcher_row.set_subtitle_lines(0)
         self.launcher_row.set_visible(False)
         self.launcher_add_btn = Gtk.Button(label='Add')
@@ -950,7 +975,7 @@ class WineInstallerWindow(Adw.ApplicationWindow):
             self._log(f'Installer exited non-zero ({self._last_error}); '
                       'checking whether files were installed anyway')
 
-        candidates = _pick_new_exe(before_exes, _snapshot_exes(drive_c))
+        candidates = _pick_new_exe(drive_c, before_exes, _snapshot_exes(drive_c))
 
         if not installer_ok and not candidates:
             self._idle(self._set_status, 'Error', self._last_error or 'Installer failed', False)
