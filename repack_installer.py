@@ -6,19 +6,21 @@ from gi.repository import Gtk, Adw, GLib, Gio
 
 import json
 import os
+from pathlib import Path
 import re
 import secrets
-import shutil
 import string
 import subprocess
 import sys
 import tarfile
-import tempfile
 import threading
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from host_process import find_umu, host_command, in_flatpak, umu_command
+import portable_umu
 
 APP_ID = 'io.github.GetTuh.RepackInstaller'
 APP_VERSION = 'dev'
@@ -27,11 +29,7 @@ DATA_DIR = os.path.join(os.path.expanduser('~'), '.local', 'share', 'repackinsta
 GAMES_ROOT = os.path.join(os.path.expanduser('~'), 'Games', 'Heroic', 'games-repacks')
 SHARED_WINEPREFIX = os.path.join(GAMES_ROOT, 'shared-prefix')
 GAMES_PREFIX_ROOT = GAMES_ROOT
-BUNDLED_UMU_DIR = os.path.join(DATA_DIR, 'bin')
-BUNDLED_UMU_PATH = os.path.join(BUNDLED_UMU_DIR, 'umu-run')
-BUNDLED_UMU_VERSION_FILE = os.path.join(BUNDLED_UMU_DIR, '.version')
-UMU_RELEASES_API = ('https://api.github.com/repos/'
-                     'Open-Wine-Components/umu-launcher/releases/latest')
+BUNDLED_UMU_PATH = Path(DATA_DIR, 'bin', 'umu-run')
 
 HEROIC_APP_ID = 'com.heroicgameslauncher.hgl'
 HEROIC_CONFIG_CANDIDATES = [
@@ -62,27 +60,6 @@ _REPACK_SUFFIX_RE = re.compile(
     r'(?:[-._ ]+Repacks?)?(?:\.site)?[\])]?[-._ ]*$',
     re.IGNORECASE
 )
-
-
-def _umu_binary():
-    if os.access(BUNDLED_UMU_PATH, os.X_OK):
-        return BUNDLED_UMU_PATH
-    return 'umu-run'
-
-
-def _umu_cmd(*args, exe_dir=None, wineprefix=SHARED_WINEPREFIX):
-    cmd = [
-        'flatpak-spawn', '--host',
-        f'--env=WINEPREFIX={wineprefix}',
-        # Must contain a '-': protonfixes in UMU-Proton 11.0-2e+ does
-        # game_id.split('-')[1] and crashes with IndexError on plain "0".
-        '--env=GAMEID=umu-default',
-        '--env=UMU_RUNTIME_UPDATE=0',
-    ]
-    if exe_dir:
-        cmd += [f'--directory={exe_dir}']
-    cmd += [_umu_binary()] + list(args)
-    return cmd
 
 
 def _fold_latin_accent(char):
@@ -155,6 +132,8 @@ def _pick_new_exe(drive_c, before, after):
 
 def _find_heroic_config_dir():
     for path in HEROIC_CONFIG_CANDIDATES:
+        if not in_flatpak() and os.path.join('.var', 'app', HEROIC_APP_ID) in path:
+            continue
         if os.path.isdir(path):
             return path
     return None
@@ -193,6 +172,8 @@ def _heroic_prefix_root(heroic_dir):
 def _find_faugus():
     found = []
     for config_dir, data_dir, is_flatpak in FAUGUS_CANDIDATES:
+        if is_flatpak and not in_flatpak():
+            continue
         if os.path.isdir(config_dir) or os.path.isdir(data_dir):
             games = os.path.join(data_dir, 'games.json')
             mtime = os.path.getmtime(games) if os.path.exists(games) else 0
@@ -245,12 +226,12 @@ def _detect_launchers():
 def _launcher_is_running(launcher):
     if launcher['flatpak']:
         result = subprocess.run(
-            ['flatpak-spawn', '--host', 'flatpak', 'ps', '--columns=application'],
+            **host_command('flatpak', 'ps', '--columns=application'),
             capture_output=True, text=True
         )
         return launcher['app_id'] in result.stdout.split()
     result = subprocess.run(
-        ['flatpak-spawn', '--host', 'pgrep'] + launcher['proc_match'],
+        **host_command('pgrep', '-u', str(os.getuid()), *launcher['proc_match']),
         capture_output=True
     )
     return result.returncode == 0
@@ -258,14 +239,14 @@ def _launcher_is_running(launcher):
 
 def _restart_launcher(launcher):
     if launcher['flatpak']:
-        subprocess.run(['flatpak-spawn', '--host', 'flatpak', 'kill', launcher['app_id']],
+        subprocess.run(**host_command('flatpak', 'kill', launcher['app_id']),
                        capture_output=True)
-        cmd = ['flatpak-spawn', '--host', 'flatpak', 'run', launcher['app_id']]
+        command = host_command('flatpak', 'run', launcher['app_id'])
     else:
-        subprocess.run(['flatpak-spawn', '--host', 'pkill'] + launcher['proc_match'],
+        subprocess.run(**host_command('pkill', '-u', str(os.getuid()), *launcher['proc_match']),
                        capture_output=True)
-        cmd = ['flatpak-spawn', '--host', launcher['command']]
-    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        command = host_command(launcher['command'])
+    subprocess.Popen(**command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def _heroic_add_game(heroic_dir, title, executable, wineprefix, art_url=None):
@@ -373,50 +354,8 @@ def _already_installed(output):
     return 'already installed' in output.lower()
 
 
-def _download_file(url, dest_path):
-    req = urllib.request.Request(url, headers={'User-Agent': 'repack-installer'})
-    with urllib.request.urlopen(req, timeout=120) as resp, open(dest_path, 'wb') as out:
-        shutil.copyfileobj(resp, out)
-
-
-def _bundled_umu_version():
-    try:
-        with open(BUNDLED_UMU_VERSION_FILE) as f:
-            return f.read().strip() or None
-    except OSError:
-        return None
-
-
 def _version_tuple(v):
     return tuple(int(p) for p in re.findall(r'\d+', v)) or (0,)
-
-
-def _fetch_latest_umu_zipapp():
-    req = urllib.request.Request(
-        UMU_RELEASES_API,
-        headers={'Accept': 'application/vnd.github+json',
-                 'User-Agent': 'repack-installer'}
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        data = json.load(resp)
-
-    for asset in data.get('assets', []):
-        if asset['name'].endswith('-zipapp.tar'):
-            return asset['browser_download_url'], data.get('tag_name')
-    return None, data.get('tag_name')
-
-
-def _install_bundled_umu(url, tag):
-    os.makedirs(BUNDLED_UMU_DIR, exist_ok=True)
-    with tempfile.TemporaryDirectory() as tmp:
-        tar_path = os.path.join(tmp, 'umu.tar')
-        _download_file(url, tar_path)
-        with tarfile.open(tar_path) as tf:
-            tf.extractall(tmp, filter='data')
-        shutil.copy2(os.path.join(tmp, 'umu', 'umu-run'), BUNDLED_UMU_PATH)
-    os.chmod(BUNDLED_UMU_PATH, 0o755)
-    with open(BUNDLED_UMU_VERSION_FILE, 'w') as f:
-        f.write(tag or '')
 
 
 class WineInstallerWindow(Adw.ApplicationWindow):
@@ -425,6 +364,7 @@ class WineInstallerWindow(Adw.ApplicationWindow):
         self.set_title('Repack Installer')
         self.set_default_size(500, 460)
         self._exe_path = None
+        self._umu_path = None
         self._proc = None
         self._last_error = None
         self._last_prefix = None
@@ -689,22 +629,28 @@ class WineInstallerWindow(Adw.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     def _check_umu(self):
-        result = subprocess.run(
-            ['flatpak-spawn', '--host', 'sh', '-c', 'command -v umu-run'],
-            capture_output=True
-        )
-        if result.returncode == 0:
-            self._idle(self._set_status, 'Ready', 'Select a setup.exe to get started', False)
-            self._idle(self.browse_btn.set_sensitive, True)
+        try:
+            umu = find_umu()
+        except OSError as e:
+            self._idle(self._set_status, 'Could not check for umu-run', str(e), False)
             return
+        if umu:
+            self._idle(self._set_umu_ready, umu, 'Select a setup.exe to get started')
+        elif not in_flatpak():
+            self._idle(self._set_status, 'umu-run not found',
+                       'Use nix run or install umu-launcher and add it to PATH', False)
+        else:
+            current = portable_umu.cached_version(BUNDLED_UMU_PATH)
+            if current:
+                self._idle(self._set_umu_ready, BUNDLED_UMU_PATH, 'Select a setup.exe to get started')
+                self._check_for_umu_update(current)
+            else:
+                self._idle(self._prompt_install_umu)
 
-        if os.access(BUNDLED_UMU_PATH, os.X_OK):
-            self._idle(self._set_status, 'Ready', 'Select a setup.exe to get started', False)
-            self._idle(self.browse_btn.set_sensitive, True)
-            self._check_for_umu_update()
-            return
-
-        self._idle(self._prompt_install_umu)
+    def _set_umu_ready(self, path, message):
+        self._umu_path = os.fspath(path)
+        self._set_status('Ready', message, False)
+        self.browse_btn.set_sensitive(True)
 
     def _prompt_install_umu(self):
         dialog = Adw.AlertDialog(
@@ -733,68 +679,63 @@ class WineInstallerWindow(Adw.ApplicationWindow):
         self._idle(self._set_status, 'Checking latest umu-launcher release…',
                    'Contacting GitHub', True)
         try:
-            url, tag = _fetch_latest_umu_zipapp()
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as e:
+            release = portable_umu.latest_release()
+        except (OSError, ValueError) as e:
             self._idle(self._set_status, 'Error', f'Failed to check releases: {e}'[:200], False)
             return
-        if not url:
+        if not release:
             self._idle(self._set_status, 'Error',
-                       'No zipapp asset found in the latest umu-launcher release', False)
+                       'No UMU archive with a checksum found. Install umu-launcher on the host.', False)
             return
 
-        self._idle(self._set_status, f'Downloading umu-run {tag}…', url, True)
+        self._idle(self._set_status, f'Downloading umu-run {release.tag}…', release.url, True)
         try:
-            _install_bundled_umu(url, tag)
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError,
-                OSError, tarfile.TarError) as e:
+            portable_umu.install(release, BUNDLED_UMU_PATH)
+        except (OSError, ValueError, tarfile.TarError) as e:
             self._idle(self._set_status, 'Error', f'Install failed: {e}'[:200], False)
             return
 
-        self._idle(self._set_status, 'Ready',
-                   f'umu-run {tag} installed. Select a setup.exe to get started', False)
-        self._idle(self.browse_btn.set_sensitive, True)
-        self._log(f'Installed bundled umu-run {tag} at {BUNDLED_UMU_PATH}')
+        self._idle(self._set_umu_ready, BUNDLED_UMU_PATH,
+                   f'umu-run {release.tag} installed. Select a setup.exe to get started')
+        self._log(f'Installed bundled umu-run {release.tag} at {BUNDLED_UMU_PATH}')
 
-    def _check_for_umu_update(self):
-        current = _bundled_umu_version()
+    def _check_for_umu_update(self, current):
         try:
-            url, tag = _fetch_latest_umu_zipapp()
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError):
+            release = portable_umu.latest_release()
+        except (OSError, ValueError) as e:
+            self._log(f'Could not check for a portable UMU update: {e}')
             return
-        if not url or not tag:
+        if not release or _version_tuple(release.tag) <= _version_tuple(current):
             return
-        if current and _version_tuple(tag) <= _version_tuple(current):
-            return
-        self._idle(self._prompt_umu_update, url, tag, current)
+        self._idle(self._prompt_umu_update, release, current)
 
-    def _prompt_umu_update(self, url, tag, current):
+    def _prompt_umu_update(self, release, current):
         dialog = Adw.AlertDialog(
             heading='umu-run update available',
-            body=f'{current or "unknown version"} → {tag}. Update the bundled copy now?'
+            body=f'{current} → {release.tag}. Update the bundled copy now?'
         )
         dialog.add_response('skip', 'Skip')
         dialog.add_response('update', 'Update')
         dialog.set_response_appearance('update', Adw.ResponseAppearance.SUGGESTED)
         dialog.set_default_response('update')
         dialog.set_close_response('skip')
-        dialog.connect('response', self._on_umu_update_response, url, tag)
+        dialog.connect('response', self._on_umu_update_response, release)
         dialog.present(self)
         return GLib.SOURCE_REMOVE
 
-    def _on_umu_update_response(self, _dialog, response, url, tag):
+    def _on_umu_update_response(self, _dialog, response, release):
         if response == 'update':
-            threading.Thread(target=self._update_umu_flow, args=(url, tag), daemon=True).start()
+            threading.Thread(target=self._update_umu_flow, args=(release,), daemon=True).start()
 
-    def _update_umu_flow(self, url, tag):
-        self._idle(self._set_status, f'Updating umu-run to {tag}…', url, True)
+    def _update_umu_flow(self, release):
+        self._idle(self._set_status, f'Updating umu-run to {release.tag}…', release.url, True)
         try:
-            _install_bundled_umu(url, tag)
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError,
-                OSError, tarfile.TarError) as e:
+            portable_umu.install(release, BUNDLED_UMU_PATH)
+        except (OSError, ValueError, tarfile.TarError) as e:
             self._idle(self._set_status, 'Error', f'Update failed: {e}'[:200], False)
             return
-        self._idle(self._set_status, 'Ready', f'umu-run updated to {tag}', False)
-        self._log(f'Updated bundled umu-run to {tag}')
+        self._idle(self._set_status, 'Ready', f'umu-run updated to {release.tag}', False)
+        self._log(f'Updated bundled umu-run to {release.tag}')
 
     def _on_browse(self, _btn):
         exe_filter = Gtk.FileFilter()
@@ -954,8 +895,8 @@ class WineInstallerWindow(Adw.ApplicationWindow):
         self._log(f'Using Wine prefix: {wineprefix}')
 
         self._idle(self._set_status, 'Installing vcrun2022…', 'winetricks vcrun2022', True)
-        if not self._run_cmd(_umu_cmd('winetricks', 'vcrun2022', wineprefix=wineprefix),
-                             label='winetricks', success_check=_already_installed):
+        winetricks = umu_command(self._umu_path, 'winetricks', 'vcrun2022', wineprefix=wineprefix)
+        if not self._run_cmd(winetricks, label='winetricks', success_check=_already_installed):
             self._idle(self._set_status, 'Error', self._last_error or 'winetricks failed', False)
             self._idle(self.install_btn.set_sensitive, True)
             self._idle(self.browse_btn.set_sensitive, True)
@@ -966,7 +907,8 @@ class WineInstallerWindow(Adw.ApplicationWindow):
 
         self._idle(self._set_status, 'Running installer…', self._exe_path, True)
         installer_ok = self._run_cmd(
-            _umu_cmd(self._exe_path, exe_dir=exe_dir, wineprefix=wineprefix), label='umu-run')
+            umu_command(self._umu_path, self._exe_path, cwd=exe_dir, wineprefix=wineprefix),
+            label='umu-run')
         if not installer_ok:
             # umu-run's exit code isn't a reliable success signal here (unlike winetricks,
             # there's no known-good text pattern to check) — Windows installers under Wine
@@ -1127,13 +1069,14 @@ class WineInstallerWindow(Adw.ApplicationWindow):
         if text:
             self.get_clipboard().set(text)
 
-    def _run_cmd(self, cmd, label, success_check=None):
+    def _run_cmd(self, command, label, success_check=None):
+        cmd = command['args']
         print(f'[repack-installer] {label}: {cmd}', flush=True)
         self._log(f'$ {label}: {" ".join(cmd)}')
         self._last_error = None
         output_lines = []
         try:
-            self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+            self._proc = subprocess.Popen(**command, stdout=subprocess.PIPE,
                                           stderr=subprocess.STDOUT)
             for line in self._proc.stdout:
                 text = line.decode(errors='replace').rstrip()

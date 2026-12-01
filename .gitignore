@@ -2,3 +2,5 @@
 HeroicGamesLauncher
 umu-launcher
 __pycache__/
+.direnv/
+/result

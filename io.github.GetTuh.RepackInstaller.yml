@@ -21,6 +21,8 @@ modules:
     buildsystem: simple
     build-commands:
       - install -Dm755 repack_installer.py /app/bin/repack_installer.py
+      - install -Dm644 host_process.py /app/bin/host_process.py
+      - install -Dm644 portable_umu.py /app/bin/portable_umu.py
       - install -Dm755 run.sh /app/bin/run.sh
       - install -Dm644 io.github.GetTuh.RepackInstaller.desktop
           /app/share/applications/io.github.GetTuh.RepackInstaller.desktop
@@ -29,6 +31,10 @@ modules:
     sources:
       - type: file
         path: repack_installer.py
+      - type: file
+        path: host_process.py
+      - type: file
+        path: portable_umu.py
       - type: file
         path: run.sh
       - type: file
