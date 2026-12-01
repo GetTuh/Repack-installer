@@ -7,6 +7,27 @@ Install Windows game repacks (FitGirl, DODI, etc.) & more on Linux — pick a `s
 
 ## Install
 
+### Nix
+
+On x86-64 Linux with Nix flakes enabled, run from a checkout:
+
+```bash
+nix run .
+```
+
+Or run directly from the fork once the flake is published:
+
+```bash
+nix run github:yisraeldov/Repack-installer
+```
+
+The flake uses `umu-launcher` from nixpkgs. It does not require Flatpak or
+download a portable copy of UMU. UMU and Winetricks may still fetch Proton,
+runtime components, and redistributables as needed. Native Heroic and Faugus
+are optional and installed separately.
+
+### Flatpak
+
 ```bash
 flatpak remote-add --if-not-exists --user repack-installer https://gettuh.github.io/Repack-installer/repackinstaller.flatpakrepo
 flatpak install --user repack-installer io.github.GetTuh.RepackInstaller
@@ -18,18 +39,48 @@ Update anytime with:
 flatpak update --user
 ```
 
-## Requirements
+The Flatpak uses the host's `umu-run` if available. Otherwise it offers to
+download a portable copy and checks the archive against the SHA-256 digest in
+the GitHub release metadata before installing it.
 
-- Flatpak
-- [Heroic Games Launcher](https://flathub.org/apps/com.heroicgameslauncher.hgl) or [Faugus Launcher](https://flathub.org/apps/io.github.Faugus.faugus-launcher) (optional, but has nice integration)
+### Native Linux without Nix
 
- `umu-run` is downloaded automatically on first run if it's missing.
- 
+Install Python 3 with PyGObject, GTK 4.10 or newer, libadwaita 1.5 or newer,
+and [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher).
+Ensure `umu-run` is on your `PATH`, then run from the checkout:
+
+```bash
+python3 repack_installer.py
+```
+
+Install `procps` if you want the app to detect and restart a running native
+launcher.
+
 ## How it works
 
-Creates a clean Wine prefix and runs the installer through [umu-run](https://github.com/Open-Wine-Components/umu-launcher) + Proton, linking the install dir, so the other files aren't lost.
+The app runs the Windows installer through UMU and Proton, using a separate
+Wine prefix per game by default. It can optionally add the installed game
+to [Heroic](https://heroicgameslauncher.com/) or
+[Faugus](https://github.com/Faugus/faugus-launcher).
+
+**Only run installers you trust.** A Wine prefix is not a security sandbox.
+Never run the app as root; use a VM if you need isolation.
 
 ## Build from source
+
+### Nix development
+
+After setting up the direnv hook for your shell, review `.envrc` and run:
+
+```bash
+direnv allow
+python3 repack_installer.py
+```
+
+Without direnv, use `nix develop -c python3 repack_installer.py`.
+Run `nix build` to build the package and `nix flake check` to run its checks.
+
+### Flatpak build
 
 ```bash
 flatpak install --user flathub org.gnome.Platform//51 org.gnome.Sdk//51
