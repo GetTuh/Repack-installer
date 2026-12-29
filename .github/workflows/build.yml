@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*'
+  pull_request:
   workflow_dispatch:
     inputs:
       version:
@@ -20,13 +21,22 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Bake app version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          VERSION="${{ inputs.version }}"
-          if [ -z "$VERSION" ] && [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            VERSION="${{ github.ref_name }}"
+          VERSION="$REQUESTED_VERSION"
+          if [[ -z "$VERSION" && "$REF_TYPE" == tag ]]; then
+            VERSION="$REF_NAME"
           fi
           VERSION="${VERSION#v}"
-          VERSION="${VERSION:-dev}"
+          if [[ -z "$VERSION" ]]; then
+            VERSION=dev
+          elif [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Expected a version such as v1.2.3' >&2
+            exit 1
+          fi
           sed -i "s/^APP_VERSION = .*/APP_VERSION = '$VERSION'/" repack_installer.py
 
       - name: Install dependencies
@@ -44,10 +54,20 @@ jobs:
           cache-key: flatpak-builder-${{ github.sha }}
           repo-dir: repo
 
+      - name: Upload PR test bundle
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: repack-installer-pr-${{ github.event.pull_request.number }}
+          path: repack-installer.flatpak
+          retention-days: 14
+
       - name: Update repo metadata
+        if: github.event_name != 'pull_request'
         run: flatpak build-update-repo repo
 
       - name: Create release
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ inputs.version || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'latest' }}
@@ -55,18 +75,21 @@ jobs:
           files: repack-installer.flatpak
 
       - name: Assemble Pages site
+        if: github.event_name != 'pull_request'
         run: |
           mkdir -p site
           cp -r repo site/repo
           cp repackinstaller.flatpakrepo site/repackinstaller.flatpakrepo
 
       - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v5
         with:
           path: site
 
   deploy-pages:
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       pages: write
