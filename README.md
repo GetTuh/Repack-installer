@@ -25,6 +25,10 @@ flatpak update --user
 
  `umu-run` is downloaded automatically on first run if it's missing.
  
+## Troubleshooting
+
+**"SELinux is blocking Wine"** (or `winetricks exited with code 1` in older versions): the system's SELinux policy stops Wine from starting. On openSUSE Tumbleweed, run `sudo zypper install selinux-policy-targeted-gaming`. On other distros, run `sudo setsebool -P selinuxuser_execmod 1`. If an earlier attempt already failed, use a new prefix folder.
+
 ## How it works
 
 Creates a clean Wine prefix and runs the installer through [umu-run](https://github.com/Open-Wine-Components/umu-launcher) + Proton, linking the install dir, so the other files aren't lost.
