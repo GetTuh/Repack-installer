@@ -70,7 +70,12 @@ def _umu_binary():
     return 'umu-run'
 
 
-def _umu_cmd(*args, exe_dir=None, wineprefix=SHARED_WINEPREFIX):
+# Old repack unpackers can deadlock under Proton with these on. Only used while
+# installing: games are started by their launcher with its own settings.
+INSTALLER_ENV = {'PROTON_USE_XALIA': '0', 'PROTON_NO_FSYNC': '1'}
+
+
+def _umu_cmd(*args, exe_dir=None, wineprefix=SHARED_WINEPREFIX, env=None):
     cmd = [
         'flatpak-spawn', '--host',
         f'--env=WINEPREFIX={wineprefix}',
@@ -79,6 +84,7 @@ def _umu_cmd(*args, exe_dir=None, wineprefix=SHARED_WINEPREFIX):
         '--env=GAMEID=umu-default',
         '--env=UMU_RUNTIME_UPDATE=0',
     ]
+    cmd += [f'--env={key}={value}' for key, value in (env or {}).items()]
     if exe_dir:
         cmd += [f'--directory={exe_dir}']
     cmd += [_umu_binary()] + list(args)
@@ -392,6 +398,15 @@ def _faugus_add_game(data_dir, title, executable, wineprefix):
     return gameid
 
 
+def _verb_installed(wineprefix, verb):
+    """Whether winetricks has recorded the verb as installed in this prefix."""
+    try:
+        with open(os.path.join(wineprefix, 'winetricks.log'), errors='replace') as f:
+            return verb in f.read().split()
+    except OSError:
+        return False
+
+
 def _already_installed(output):
     return 'already installed' in output.lower()
 
@@ -449,6 +464,7 @@ class WineInstallerWindow(Adw.ApplicationWindow):
         self.set_default_size(500, 460)
         self._exe_path = None
         self._proc = None
+        self._cancelled = False
         self._last_error = None
         self._last_prefix = None
         self._pending_launcher = None
@@ -596,6 +612,14 @@ class WineInstallerWindow(Adw.ApplicationWindow):
         self.install_btn.set_sensitive(False)
         self.install_btn.connect('clicked', self._on_install)
         main_box.append(self.install_btn)
+
+        self.cancel_btn = Gtk.Button(label='Cancel')
+        self.cancel_btn.add_css_class('destructive-action')
+        self.cancel_btn.add_css_class('pill')
+        self.cancel_btn.set_halign(Gtk.Align.CENTER)
+        self.cancel_btn.set_visible(False)
+        self.cancel_btn.connect('clicked', self._on_cancel)
+        main_box.append(self.cancel_btn)
 
         self.prefix_group = Adw.PreferencesGroup(title='Result')
         self.prefix_group.set_visible(False)
@@ -968,9 +992,39 @@ class WineInstallerWindow(Adw.ApplicationWindow):
         self.launcher_row.set_visible(False)
         self.restart_row.set_visible(False)
         self.restart_btn.set_sensitive(True)
+        self._cancelled = False
+        self.install_btn.set_visible(False)
+        self.cancel_btn.set_sensitive(True)
+        self.cancel_btn.set_visible(True)
         self._set_status('Starting…', 'Launching umu-run…', True)
-        threading.Thread(target=self._run_install, args=(wineprefix, title, launcher, skip_selinux_check),
+        threading.Thread(target=self._install_flow, args=(wineprefix, title, launcher, skip_selinux_check),
                          daemon=True).start()
+
+    def _on_cancel(self, _btn):
+        self.cancel_btn.set_sensitive(False)
+        self._set_status('Cancelling…', 'Stopping the installer', True)
+        self._cancelled = True
+        proc = self._proc
+        if proc:
+            # flatpak-spawn forwards this to umu-run, which takes Wine down with it.
+            proc.terminate()
+
+    def _install_flow(self, *args):
+        try:
+            self._run_install(*args)
+        finally:
+            self._idle(self._show_install_btn)
+
+    def _show_install_btn(self):
+        self.cancel_btn.set_visible(False)
+        self.install_btn.set_visible(True)
+        return GLib.SOURCE_REMOVE
+
+    def _finish_cancelled(self):
+        self._set_status('Cancelled', 'Files already unpacked were left in the prefix', False)
+        self.install_btn.set_sensitive(True)
+        self.browse_btn.set_sensitive(True)
+        return GLib.SOURCE_REMOVE
 
     def _prompt_selinux_fix(self, command):
         self._set_status('SELinux is blocking Wine',
@@ -1012,20 +1066,31 @@ class WineInstallerWindow(Adw.ApplicationWindow):
         exe_dir = os.path.dirname(self._exe_path)
         self._log(f'Using Wine prefix: {wineprefix}')
 
-        self._idle(self._set_status, 'Installing vcrun2022…', 'winetricks vcrun2022', True)
-        if not self._run_cmd(_umu_cmd('winetricks', 'vcrun2022', wineprefix=wineprefix),
-                             label='winetricks', success_check=_already_installed):
-            self._idle(self._set_status, 'Error', self._last_error or 'winetricks failed', False)
-            self._idle(self.install_btn.set_sensitive, True)
-            self._idle(self.browse_btn.set_sensitive, True)
-            return
+        # Skips a full Proton startup just for winetricks to say it's already there.
+        if _verb_installed(wineprefix, 'vcrun2022'):
+            self._log('vcrun2022 is already installed in this prefix, skipping')
+        else:
+            self._idle(self._set_status, 'Installing vcrun2022…', 'winetricks vcrun2022', True)
+            if not self._run_cmd(_umu_cmd('winetricks', 'vcrun2022', wineprefix=wineprefix),
+                                 label='winetricks', success_check=_already_installed):
+                if self._cancelled:
+                    self._idle(self._finish_cancelled)
+                    return
+                self._idle(self._set_status, 'Error', self._last_error or 'winetricks failed', False)
+                self._idle(self.install_btn.set_sensitive, True)
+                self._idle(self.browse_btn.set_sensitive, True)
+                return
 
         drive_c = os.path.join(wineprefix, 'drive_c')
         before_exes = _snapshot_exes(drive_c)
 
         self._idle(self._set_status, 'Running installer…', self._exe_path, True)
         installer_ok = self._run_cmd(
-            _umu_cmd(self._exe_path, exe_dir=exe_dir, wineprefix=wineprefix), label='umu-run')
+            _umu_cmd(self._exe_path, exe_dir=exe_dir, wineprefix=wineprefix,
+                     env=INSTALLER_ENV), label='umu-run')
+        if self._cancelled:
+            self._idle(self._finish_cancelled)
+            return
         if not installer_ok:
             # umu-run's exit code isn't a reliable success signal here (unlike winetricks,
             # there's no known-good text pattern to check) — Windows installers under Wine
@@ -1190,10 +1255,14 @@ class WineInstallerWindow(Adw.ApplicationWindow):
         print(f'[repack-installer] {label}: {cmd}', flush=True)
         self._log(f'$ {label}: {" ".join(cmd)}')
         self._last_error = None
+        if self._cancelled:
+            return False
         output_lines = []
         try:
             self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                           stderr=subprocess.STDOUT)
+            if self._cancelled:  # clicked while the process was starting
+                self._proc.terminate()
             for line in self._proc.stdout:
                 text = line.decode(errors='replace').rstrip()
                 output_lines.append(text)
