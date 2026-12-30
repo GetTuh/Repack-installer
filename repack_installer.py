@@ -85,6 +85,29 @@ def _umu_cmd(*args, exe_dir=None, wineprefix=SHARED_WINEPREFIX):
     return cmd
 
 
+def _selinux_fix_command():
+    """Return the command that lets Wine run, or None if SELinux isn't blocking it.
+
+    With selinuxuser_execmod off (the openSUSE default), Wine can't make its own
+    DLLs executable and crashes, which only surfaces as "winetricks exited with code 1".
+    """
+    script = ('cat /sys/fs/selinux/enforce && echo && '
+              'cat /sys/fs/selinux/booleans/selinuxuser_execmod && echo && '
+              '. /etc/os-release && echo "$ID"')
+    try:
+        result = subprocess.run(['flatpak-spawn', '--host', 'sh', '-c', script],
+                                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # e.g. "1", "0 0" (current and pending value), "opensuse-tumbleweed"
+    lines = result.stdout.splitlines()
+    if len(lines) < 2 or lines[0].strip() != '1' or not lines[1].startswith('0'):
+        return None
+    if len(lines) > 2 and lines[2] == 'opensuse-tumbleweed':
+        return 'sudo zypper install selinux-policy-targeted-gaming'
+    return 'sudo setsebool -P selinuxuser_execmod 1'
+
+
 def _fold_latin_accent(char):
     base = unicodedata.normalize('NFD', char)[0]
     return base if base.isascii() else char
@@ -933,7 +956,7 @@ class WineInstallerWindow(Adw.ApplicationWindow):
             # Setting the text fires 'changed', which marks the prefix as custom.
             self.prefix_entry_row.set_text(folder.get_path())
 
-    def _on_install(self, _btn):
+    def _on_install(self, _btn, skip_selinux_check=False):
         if not self._exe_path:
             return
         wineprefix = self._effective_wineprefix()
@@ -946,10 +969,46 @@ class WineInstallerWindow(Adw.ApplicationWindow):
         self.restart_row.set_visible(False)
         self.restart_btn.set_sensitive(True)
         self._set_status('Starting…', 'Launching umu-run…', True)
-        threading.Thread(target=self._run_install, args=(wineprefix, title, launcher),
+        threading.Thread(target=self._run_install, args=(wineprefix, title, launcher, skip_selinux_check),
                          daemon=True).start()
 
-    def _run_install(self, wineprefix, title, launcher):
+    def _prompt_selinux_fix(self, command):
+        self._set_status('SELinux is blocking Wine',
+                         'Apply the fix, then click Install again', False)
+        self._log(f'To fix it, run in a terminal: {command}')
+        self.install_btn.set_sensitive(True)
+        self.browse_btn.set_sensitive(True)
+        dialog = Adw.AlertDialog(
+            heading='SELinux is blocking Wine',
+            body='Your system\'s security policy stops Wine from starting, so the install '
+                 f'would fail. To allow it, run this in a terminal:\n\n{command}\n\n'
+                 'SELinux stays on, but this relaxes one memory protection for all the '
+                 'programs you run. Then click Install again.'
+        )
+        dialog.add_response('cancel', 'Cancel')
+        dialog.add_response('continue', 'Try Anyway')
+        dialog.add_response('copy', 'Copy Command')
+        dialog.set_response_appearance('copy', Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response('copy')
+        dialog.set_close_response('cancel')
+        dialog.connect('response', self._on_selinux_fix_response, command)
+        dialog.present(self)
+        return GLib.SOURCE_REMOVE
+
+    def _on_selinux_fix_response(self, _dialog, response, command):
+        if response == 'copy':
+            self.get_clipboard().set(command)
+        elif response == 'continue':
+            self._on_install(None, skip_selinux_check=True)
+
+    def _run_install(self, wineprefix, title, launcher, skip_selinux_check=False):
+        # Checked before anything runs, so a failed attempt doesn't leave a broken prefix.
+        if not skip_selinux_check:
+            command = _selinux_fix_command()
+            if command:
+                self._idle(self._prompt_selinux_fix, command)
+                return
+
         exe_dir = os.path.dirname(self._exe_path)
         self._log(f'Using Wine prefix: {wineprefix}')
 
