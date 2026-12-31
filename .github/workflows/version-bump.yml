@@ -24,7 +24,7 @@ jobs:
         id: next
         run: |
           git fetch --tags
-          latest=$(git tag --list 'v*' --sort=-v:refname | head -n1)
+          latest=$(git tag --list 'v*' --sort=-v:refname | grep -m1 -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || true)
           if [ -z "$latest" ]; then
             next="v0.1.0"
           else
@@ -35,15 +35,18 @@ jobs:
           echo "version=$next" >> "$GITHUB_OUTPUT"
 
       - name: Tag and push
+        env:
+          NEXT_VERSION: ${{ steps.next.outputs.version }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag "${{ steps.next.outputs.version }}"
-          git push origin "${{ steps.next.outputs.version }}"
+          git tag "$NEXT_VERSION"
+          git push origin "$NEXT_VERSION"
 
       - name: Trigger build & publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEXT_VERSION: ${{ steps.next.outputs.version }}
         run: |
           # A tag pushed using the default GITHUB_TOKEN does not trigger other
           # workflows (GitHub suppresses that to avoid recursive runs), so
@@ -55,4 +58,4 @@ jobs:
           # the build+release steps succeed. master and the tag point at the
           # same commit at this point, so nothing is lost — the version is
           # passed explicitly instead of being inferred from the ref.
-          gh workflow run build.yml --ref master -f version="${{ steps.next.outputs.version }}"
+          gh workflow run build.yml --ref master -f version="$NEXT_VERSION"

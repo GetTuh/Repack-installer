@@ -1,0 +1,36 @@
+name: Require tested PRs
+
+on:
+  pull_request_target:
+    types: [opened, edited, reopened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  check:
+    # The owner's and bots' PRs (e.g. Renovate) skip the check.
+    if: github.event.pull_request.user.login != github.repository_owner && github.event.pull_request.user.type != 'Bot'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close untested PRs, reopen once ticked
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          STATE: ${{ github.event.pull_request.state }}
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          # No checkout: pull_request_target must never run code from the PR.
+          if printf '%s' "$BODY" | grep -qiE '^\s*[-*] \[x\] I built the Flatpak'; then
+            if [ "$STATE" = closed ]; then
+              gh pr reopen "$PR"
+              gh pr comment "$PR" --body "Testing box ticked, reopened. Thanks!"
+            fi
+            exit 0
+          fi
+          if [ "$STATE" = open ]; then
+            gh pr close "$PR" --comment "Closing automatically: this PR doesn't confirm it was tested end to end.
+
+          Build the Flatpak (or grab the bundle from this PR's **Build Flatpak** run), install at least one real game with it (a small GOG installer takes about a minute), then edit the PR description, tick the testing box and name the installer. The PR reopens on its own once the box is ticked."
+          fi
